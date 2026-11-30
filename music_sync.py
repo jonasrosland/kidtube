@@ -38,8 +38,12 @@ EXCLUDED_PHRASES = (
     "performance", "choreography", "stage", "interview", "making of", "reupload",
     "sign language",
 )
+LYRIC_PHRASES = ("lyric", "lyrics")
 # Dropped from artist names when matching, so "Encanto - Cast" / "Cast of Frozen 2" still match titles.
 ARTIST_FILLER_WORDS = {"cast", "of", "the", "from"}
+# Bump when matching rules change, so tracks that found no video under older rules
+# are searched again on the next sync instead of waiting out retry_missing_days.
+MATCHER_VERSION = 2
 
 log = logging.getLogger("uvicorn.error").getChild("music")
 
@@ -156,8 +160,12 @@ def _has_phrase(haystack: str, phrase: str) -> bool:
     return f" {phrase} " in f" {haystack} "
 
 
-def _score_candidate(track: dict, video: dict) -> int | None:
-    """Score a search result as the track's official music video, or None if it doesn't qualify."""
+def _score_candidate(track: dict, video: dict, lyric_video: bool = False) -> int | None:
+    """Score a search result as the track's official music video, or None if it doesn't qualify.
+
+    With lyric_video=True, score it as an official lyric video instead — the fallback for
+    songs (often soundtrack songs) that never got a music video.
+    """
     title = _norm(video.get("title", ""))
     author = _norm(video.get("author", ""))
     title_compact = title.replace(" ", "")
@@ -173,6 +181,8 @@ def _score_candidate(track: dict, video: dict) -> int | None:
     if not name or not (_has_phrase(title, name) or name.replace(" ", "") in title_compact):
         return None
     for phrase in EXCLUDED_PHRASES:
+        if lyric_video and phrase in LYRIC_PHRASES:
+            continue
         if _has_phrase(title, phrase) and not _has_phrase(track_name, phrase):
             return None
     if author.endswith(" topic"):  # auto-generated audio-only "art tracks"
@@ -190,6 +200,14 @@ def _score_candidate(track: dict, video: dict) -> int | None:
     if not (artist_in_author or verified):
         return None
     is_vevo = verified and author_compact.endswith("vevo")
+
+    if lyric_video:
+        # Only lyric videos labelled official, from a verified uploader (artist, label or studio) —
+        # not the many verified lyric aggregators (7clouds etc.) that don't say "official".
+        is_lyric = any(_has_phrase(title, f"{p} video") for p in LYRIC_PHRASES)
+        if not (is_lyric and verified and _has_phrase(title, "official")):
+            return None
+        is_vevo = False
 
     official = _has_phrase(title, "official") and (
         _has_phrase(title, "video") or _has_phrase(title, "mv")
@@ -242,25 +260,37 @@ async def find_music_video(
     base_url: str,
     track: dict,
     music: dict | None = None,
-) -> str | None:
-    """Search Invidious for the track's official music video. Returns a video ID or None."""
+) -> tuple[str, str] | None:
+    """Search Invidious for the track's official music video, falling back to an official
+    lyric video. Returns (video ID, kind) with kind "music video" or "lyric video", or None."""
     artist = track["artists"][0] if track["artists"] else ""
-    query = f"{artist} {_clean_track_name(track['name'])} official music video".strip()
-    r = await client.get(f"{base_url}/api/v1/search", params={"q": query, "type": "video"})
-    r.raise_for_status()
-    best: tuple[int, str] | None = None
-    for rank, video in enumerate(r.json()):
-        if video.get("type") != "video" or not video.get("videoId"):
-            continue
-        if music and _is_blocked(music, video):
-            continue
-        score = _score_candidate(track, video)
-        if score is None:
-            continue
-        score = score * 10 - rank  # prefer higher-ranked results on ties
-        if best is None or score > best[0]:
-            best = (score, video["videoId"])
-    return best[1] if best else None
+    name = _clean_track_name(track["name"])
+    results: dict[str, list] = {}
+    for kind, suffix, lyric in (
+        ("music video", "official music video", False),
+        ("lyric video", "official lyric video", True),
+    ):
+        query = f"{artist} {name} {suffix}".strip()
+        r = await client.get(f"{base_url}/api/v1/search", params={"q": query, "type": "video"})
+        r.raise_for_status()
+        results[kind] = r.json()
+        # Lyric videos often turn up in the music-video search too; check those results as well.
+        candidates = results[kind] if not lyric else results[kind] + results["music video"]
+        best: tuple[int, str] | None = None
+        for rank, video in enumerate(candidates):
+            if video.get("type") != "video" or not video.get("videoId"):
+                continue
+            if music and _is_blocked(music, video):
+                continue
+            score = _score_candidate(track, video, lyric_video=lyric)
+            if score is None:
+                continue
+            score = score * 10 - rank  # prefer higher-ranked results on ties
+            if best is None or score > best[0]:
+                best = (score, video["videoId"])
+        if best:
+            return best[1], kind
+    return None
 
 
 # --- Invidious playlist ----------------------------------------------------
@@ -341,21 +371,31 @@ async def sync(cfg: dict) -> dict:
             entry = known.get(track["id"])
             if entry and entry.get("video_id") in blocked_videos:
                 entry = None  # newly blocked: search again for an alternative
-            if entry and (entry.get("video_id") or now - entry.get("checked", 0) < retry_after):
+            if entry and (
+                entry.get("video_id")
+                or (
+                    entry.get("matcher", 1) >= MATCHER_VERSION
+                    and now - entry.get("checked", 0) < retry_after
+                )
+            ):
                 continue
             try:
-                video_id = await find_music_video(client, base_url, track, music)
+                match = await find_music_video(client, base_url, track, music)
             except httpx.HTTPError as e:
                 log.warning("Search failed for %s: %s", track["name"], e)
                 continue
             searched += 1
+            video_id, kind = match or (None, None)
             known[track["id"]] = {
                 "name": track["name"],
                 "artists": track["artists"],
                 "video_id": video_id,
+                "kind": kind,
                 "checked": now,
+                "matcher": MATCHER_VERSION,
             }
-            log.info("%s – %s -> %s", ", ".join(track["artists"]), track["name"], video_id or "no official video")
+            result = f"{video_id} ({kind})" if video_id else "no official video"
+            log.info("%s – %s -> %s", ", ".join(track["artists"]), track["name"], result)
 
         # Forget tracks that left the Spotify playlist.
         current_ids = {t["id"] for t in tracks}
