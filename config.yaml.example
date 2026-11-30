@@ -39,3 +39,25 @@ live_cams:
   - name: "Monterey Bay Aquarium"
     emoji: "🦭"
     channel_id: "UCPLACEHOLDER_CHANNEL_ID"
+
+# Music — daily sync of a Spotify playlist into an Invidious playlist of official
+# music videos, shown as a "Music" pill. Remove this section to disable.
+# See README for the one-time Spotify/Invidious setup.
+music:
+  name: "Music"
+  spotify_client_id: "your-spotify-client-id"
+  spotify_client_secret: "your-spotify-client-secret"
+  spotify_playlist: "https://open.spotify.com/playlist/xxxxxxxxxxxxxxxxxxxxxx"
+  # spotify_redirect_uri: "http://127.0.0.1:8888/callback"  # must match the Spotify app settings
+  invidious_sid: "your-invidious-SID-cookie"
+  # invidious_playlist_id: "IVxxxxxxxxxx"  # optional; auto-created (unlisted) if omitted
+  playlist_title: "Music"
+  sync_interval_hours: 24
+  retry_missing_days: 7      # re-search tracks with no official video after this many days
+  min_duration_seconds: 0    # overrides the global Shorts filter for this pill
+  # Wrong or unwanted match? Block the video (or a whole channel); the next sync
+  # removes it and searches for an alternative.
+  blocked_videos: []         # e.g. ["y2prmubAic4"]
+  blocked_channels: []       # channel name or ID, e.g. ["iNSTIKYOU"]
+  # Songs to skip entirely: Spotify song link (Share → Copy Song Link) or exact song title.
+  blocked_tracks: []         # e.g. ["Pink Pony Club"]

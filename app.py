@@ -1,6 +1,7 @@
 import asyncio
 import random
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urljoin, urlparse
 
@@ -10,6 +11,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+
+import music_sync
 
 CONFIG_PATH = Path(__file__).parent / "config.yaml"
 
@@ -29,6 +32,20 @@ def live_cams_channel_name(cfg: dict) -> str | None:
     if not cfg.get("live_cams"):
         return None
     return cfg.get("live_cams_channel_name", "Live Cams")
+
+
+def get_channels(cfg: dict) -> list[dict]:
+    """Configured channels, plus the synced Spotify music playlist once it exists."""
+    channels = list(cfg.get("channels", []))
+    music = cfg.get("music") or {}
+    playlist_id = music_sync.music_playlist_id(cfg) if music.get("enabled", True) and music else None
+    if playlist_id:
+        channels.append({
+            "name": music.get("name", "Music"),
+            "playlist": playlist_id,
+            "min_duration_seconds": music.get("min_duration_seconds", 0),
+        })
+    return channels
 
 
 def _normalize_video_id(value: str | None) -> str | None:
@@ -54,7 +71,14 @@ def _normalize_video_id(value: str | None) -> str | None:
     return value
 
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    sync_task = asyncio.create_task(music_sync.run_forever(load_config))
+    yield
+    sync_task.cancel()
+
+
+app = FastAPI(lifespan=lifespan)
 
 app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
@@ -626,7 +650,7 @@ async def fetch_channel_videos(
 async def home(request: Request, channel: str | None = None, playlist: str | None = None):
     cfg = load_config()
     invidious_url = cfg.get("invidious_url", "").rstrip("/")
-    channels = cfg.get("channels", [])
+    channels = get_channels(cfg)
     kid_name = cfg.get("kid_name", "Aurora")
     cams_channel = live_cams_channel_name(cfg)
 
@@ -656,6 +680,7 @@ async def home(request: Request, channel: str | None = None, playlist: str | Non
     elif channel:
         ch = next((c for c in channels if c["name"] == channel), None)
         if ch:
+            min_dur = ch.get("min_duration_seconds", min_dur)
             if "playlists" in ch:
                 selected_playlists = ch["playlists"]
                 if playlist:
@@ -692,12 +717,12 @@ async def random_episode(channel: str, playlist: str | None = None):
     if cams_channel and channel == cams_channel:
         return RedirectResponse(f"/?channel={quote(channel)}", status_code=302)
 
-    ch = next((c for c in cfg.get("channels", []) if c["name"] == channel), None)
+    ch = next((c for c in get_channels(cfg) if c["name"] == channel), None)
     if not ch:
         return RedirectResponse("/", status_code=302)
 
     count = cfg.get("videos_per_channel", 12)
-    min_dur = cfg.get("min_duration_seconds", 60)
+    min_dur = ch.get("min_duration_seconds", cfg.get("min_duration_seconds", 60))
     playlist_id = playlist
 
     if "playlists" in ch and not playlist_id:
@@ -781,7 +806,7 @@ async def watch(request: Request, video_id: str, channel: str | None = None):
         "hls_url": hls_url,
         "vod_url": vod_url,
         "invidious_embed_url": invidious_embed_url,
-        "channels": cfg.get("channels", []),
+        "channels": get_channels(cfg),
         "kid_name": cfg.get("kid_name", "Kid"),
         "back_href": back_href,
         "back_label": back_label,
