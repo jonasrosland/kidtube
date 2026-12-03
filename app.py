@@ -1,5 +1,6 @@
 import asyncio
 import random
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -84,23 +85,45 @@ app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), na
 templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
 
 
-async def _get_ytdlp_stream_url(video_id: str, *, live: bool = False) -> str | None:
-    """Extract best stream URL via yt-dlp (fallback when Invidious unavailable)."""
-    fmt = "best" if live else "best[ext=mp4]/best[ext=webm]/best"
+async def _run_ytdlp(args: list[str]) -> str | None:
+    """Run yt-dlp and return its first output line if it is a URL."""
     try:
         proc = await asyncio.create_subprocess_exec(
             "yt-dlp",
-            "-g",
-            "-f", fmt,
-            f"https://www.youtube.com/watch?v={video_id}",
+            *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
-        url = stdout.decode().strip()
-        return url if url and url.startswith("http") else None
+        lines = stdout.decode().strip().splitlines()
+        url = lines[0].strip() if lines else ""
+        return url if url.startswith("http") else None
     except Exception:
         return None
+
+
+async def _get_ytdlp_stream_url(video_id: str) -> str | None:
+    """Extract best VOD stream URL via yt-dlp (fallback when Invidious unavailable)."""
+    return await _run_ytdlp([
+        "-g",
+        "-f", "best[ext=mp4]/best[ext=webm]/best",
+        f"https://www.youtube.com/watch?v={video_id}",
+    ])
+
+
+async def _get_ytdlp_live_master_url(video_id: str) -> str | None:
+    """Return the HLS master playlist of a live stream.
+
+    YouTube serves live streams as separate video-only and audio-only HLS tracks, so there is
+    no single format with both and `-f best` fails. The master playlist (yt-dlp's
+    manifest_url) lists every video variant and links each to its audio track.
+    """
+    return await _run_ytdlp([
+        "-q", "--no-warnings",
+        "-f", "bestvideo/best",
+        "--print", "manifest_url",
+        f"https://www.youtube.com/watch?v={video_id}",
+    ])
 
 
 async def _get_ytdlp_hls_url(video_id: str, *, force_refresh: bool = False) -> str | None:
@@ -110,22 +133,35 @@ async def _get_ytdlp_hls_url(video_id: str, *, force_refresh: bool = False) -> s
         url, expires = _ytdlp_hls_cache[video_id]
         if expires > now:
             return url
-    url = await _get_ytdlp_stream_url(video_id, live=True)
+    url = await _get_ytdlp_live_master_url(video_id)
     if url:
         _ytdlp_hls_cache[video_id] = (url, now + 45)
     return url
 
 
+_HLS_URI_ATTR = re.compile(r'URI="([^"]+)"')
+
+
 def _rewrite_hls_playlist(body: str, playlist_url: str, proxy_base: str) -> str:
-    """Rewrite HLS playlist URLs to go through our proxy (avoids CORS and broken Invidious proxy)."""
+    """Rewrite HLS playlist URLs to go through our proxy (avoids CORS and broken Invidious proxy).
+
+    Covers URL lines (variants, segments) and URI="..." attributes in tags, which a master
+    playlist uses for its audio tracks (#EXT-X-MEDIA) and a media playlist for its init
+    segment (#EXT-X-MAP).
+    """
+    def proxied(url: str) -> str:
+        absolute = url if url.startswith("http") else urljoin(playlist_url, url)
+        return f"{proxy_base}?url={quote(absolute, safe='')}"
+
     lines: list[str] = []
     for line in body.splitlines():
         stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
             lines.append(line)
-            continue
-        absolute = stripped if stripped.startswith("http") else urljoin(playlist_url, stripped)
-        lines.append(f"{proxy_base}?url={quote(absolute, safe='')}")
+        elif stripped.startswith("#"):
+            lines.append(_HLS_URI_ATTR.sub(lambda m: f'URI="{proxied(m.group(1))}"', line))
+        else:
+            lines.append(proxied(stripped))
     return "\n".join(lines) + "\n"
 
 
