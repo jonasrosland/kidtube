@@ -1,6 +1,6 @@
 # KidTube
 
-Kid-focused YouTube frontend. Curated channels, no Shorts, simple UI. Uses Invidious for catalog and playback; falls back to yt-dlp stream proxy when Invidious can't serve a video.
+Kid-focused YouTube frontend. Curated channels, no Shorts, simple UI. Uses Invidious for the catalog and all video playback. Live cams are the one exception: Invidious cannot serve live streams yet (iv-org/invidious-companion#7), so kidtube finds their HLS playlists with yt-dlp and proxies them.
 
 ![KidTube screenshot](screenshots/image.png)
 

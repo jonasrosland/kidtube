@@ -102,17 +102,12 @@ async def _run_ytdlp(args: list[str]) -> str | None:
         return None
 
 
-async def _get_ytdlp_stream_url(video_id: str) -> str | None:
-    """Extract best VOD stream URL via yt-dlp (fallback when Invidious unavailable)."""
-    return await _run_ytdlp([
-        "-g",
-        "-f", "best[ext=mp4]/best[ext=webm]/best",
-        f"https://www.youtube.com/watch?v={video_id}",
-    ])
-
-
 async def _get_ytdlp_live_master_url(video_id: str) -> str | None:
     """Return the HLS master playlist of a live stream.
+
+    yt-dlp is used for live streams only: Invidious cannot serve them (its companion drops
+    YouTube's hlsManifestUrl; iv-org/invidious-companion#7). Everything else plays through
+    Invidious.
 
     YouTube serves live streams as separate video-only and audio-only HLS tracks, so there is
     no single format with both and `-f best` fails. The master playlist (yt-dlp's
@@ -186,23 +181,18 @@ def _invidious_embeddable(video_info: dict) -> bool:
 
 
 def _pick_invidious_stream_url(base_url: str, video_info: dict, video_id: str) -> str | None:
-    """Best progressive stream URL for proxied <video> playback."""
+    """Best progressive stream URL for proxied <video> playback, served by Invidious.
+
+    video_info comes from the API with local=true, so stream URLs are Invidious paths
+    (/videoplayback?...). An absolute URL would point straight at YouTube: skip it.
+    """
     base = base_url.rstrip("/")
-    for stream in video_info.get("formatStreams") or []:
-        mime = stream.get("type", "")
-        if "mp4" in mime or "webm" in mime:
-            url = stream.get("url") or ""
-            if url.startswith("/"):
-                return base + url
-            if url.startswith("http"):
-                return url
-    if video_info.get("formatStreams"):
-        stream = video_info["formatStreams"][0]
+    streams = video_info.get("formatStreams") or []
+    preferred = [s for s in streams if "mp4" in s.get("type", "") or "webm" in s.get("type", "")]
+    for stream in preferred + streams:
         url = stream.get("url") or ""
         if url.startswith("/"):
             return base + url
-        if url.startswith("http"):
-            return url
     if video_info.get("adaptiveFormats"):
         return None
     return f"{base}/latest_version?id={video_id}&local=true"
@@ -222,9 +212,6 @@ async def _get_vod_upstream_url(video_id: str, invidious_url: str | None) -> str
             if info and _invidious_embeddable(info):
                 upstream = _pick_invidious_stream_url(invidious_url, info, video_id)
 
-    if not upstream:
-        upstream = await _get_ytdlp_stream_url(video_id)
-
     if upstream:
         _vod_upstream_cache[video_id] = (upstream, now + VOD_UPSTREAM_TTL)
     return upstream
@@ -235,25 +222,41 @@ async def _proxy_stream(request: Request, upstream: str) -> Response | Streaming
     range_header = request.headers.get("range")
     req_headers = {"Range": range_header} if range_header else {}
 
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-        r = await client.get(upstream, headers=req_headers)
-        if r.status_code >= 400:
-            return JSONResponse({"error": "Upstream stream unavailable"}, status_code=502)
+    # Stream the body as it arrives: browsers ask for "bytes=0-", the whole file, and
+    # buffering it delayed the first byte until the full video was downloaded.
+    client = httpx.AsyncClient(timeout=60, follow_redirects=True)
+    try:
+        r = await client.send(client.build_request("GET", upstream, headers=req_headers), stream=True)
+    except httpx.HTTPError:
+        await client.aclose()
+        return JSONResponse({"error": "Upstream stream unavailable"}, status_code=502)
+    if r.status_code >= 400:
+        await r.aclose()
+        await client.aclose()
+        return JSONResponse({"error": "Upstream stream unavailable"}, status_code=502)
 
-        passthrough = {
-            key: value
-            for key, value in r.headers.items()
-            if key.lower() in {"content-type", "content-length", "content-range", "accept-ranges"}
-        }
-        if "accept-ranges" not in {k.lower() for k in passthrough}:
-            passthrough["Accept-Ranges"] = "bytes"
+    passthrough = {
+        key: value
+        for key, value in r.headers.items()
+        if key.lower() in {"content-type", "content-length", "content-range", "accept-ranges"}
+    }
+    if "accept-ranges" not in {k.lower() for k in passthrough}:
+        passthrough["Accept-Ranges"] = "bytes"
 
-        return Response(
-            content=r.content,
-            status_code=r.status_code,
-            headers=passthrough,
-            media_type=passthrough.get("content-type", "video/mp4"),
-        )
+    async def body():
+        try:
+            async for chunk in r.aiter_raw():
+                yield chunk
+        finally:
+            await r.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        body(),
+        status_code=r.status_code,
+        headers=passthrough,
+        media_type=passthrough.get("content-type", "video/mp4"),
+    )
 
 
 @app.get("/video/{video_id}")
@@ -270,37 +273,63 @@ async def video_proxy(video_id: str, request: Request):
     return await _proxy_stream(request, upstream)
 
 
-@app.get("/stream-proxy/{video_id}")
-async def stream_proxy(video_id: str, request: Request):
-    """Proxy video stream via yt-dlp (fallback when Invidious unavailable)."""
-    upstream = await _get_ytdlp_stream_url(video_id)
-    if not upstream:
-        return JSONResponse({"error": "Could not extract stream"}, status_code=502)
-    return await _proxy_stream(request, upstream)
+def _is_live_stream_url(url: str) -> bool:
+    """True for URLs the live proxy may fetch: YouTube's HLS playlist and segment hosts."""
+    parsed = urlparse(url)
+    return parsed.scheme == "https" and (parsed.hostname or "").endswith(".googlevideo.com")
+
+
+async def _get_live_stream(client: httpx.AsyncClient, url: str) -> httpx.Response | None:
+    """GET a live playlist or segment, following redirects only to allowed hosts."""
+    for _ in range(5):
+        if not _is_live_stream_url(url):
+            return None
+        r = await client.get(url)
+        if not r.is_redirect:
+            return r
+        url = urljoin(url, r.headers.get("location", ""))
+    return None
+
+
+async def _is_live_video(video_id: str) -> bool:
+    """True for a configured live cam, or a video Invidious reports as live now."""
+    cfg = load_config()
+    if _is_configured_live_cam(cfg, video_id):
+        return True
+    invidious_url = cfg.get("invidious_url", "").rstrip("/")
+    if not invidious_url:
+        return False
+    async with httpx.AsyncClient(timeout=10) as client:
+        info = await _fetch_video_info(client, invidious_url, video_id)
+    return bool(info and info.get("liveNow"))
 
 
 @app.get("/live-hls/{video_id}")
 async def live_hls_proxy(request: Request, video_id: str, url: str | None = None):
-    """Proxy live HLS playlists and segments via yt-dlp URLs (Invidious /videoplayback often 403s)."""
+    """Proxy live HLS playlists and segments, found by yt-dlp (Invidious can't serve live)."""
     video_id = _normalize_video_id(video_id) or video_id
     proxy_base = f"{str(request.base_url).rstrip('/')}/live-hls/{video_id}"
+    if url is not None and not _is_live_stream_url(url):
+        return JSONResponse({"error": "Not a live stream URL"}, status_code=400)
+    if url is None and not await _is_live_video(video_id):
+        return JSONResponse({"error": "Not a live stream"}, status_code=404)
     fetch_url = url or await _get_ytdlp_hls_url(video_id)
     if not fetch_url:
         return JSONResponse({"error": "Could not extract live stream"}, status_code=502)
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
-        r = await client.get(fetch_url)
-        if r.status_code in {403, 410} and not url:
+    async with httpx.AsyncClient(follow_redirects=False, timeout=30) as client:
+        r = await _get_live_stream(client, fetch_url)
+        if r is not None and r.status_code in {403, 410} and not url:
             _ytdlp_hls_cache.pop(video_id, None)
             fetch_url = await _get_ytdlp_hls_url(video_id, force_refresh=True)
             if not fetch_url:
                 return JSONResponse({"error": "Live stream expired"}, status_code=502)
-            r = await client.get(fetch_url)
-        if r.status_code >= 400:
+            r = await _get_live_stream(client, fetch_url)
+        if r is None or r.status_code >= 400:
             return JSONResponse({"error": "Upstream stream unavailable"}, status_code=502)
 
         content_type = r.headers.get("content-type", "")
-        data = await r.aread()
+        data = r.content
 
     text = data.decode(errors="ignore")
     if _is_hls_playlist(content_type, text, str(r.url)):
@@ -542,9 +571,16 @@ async def _fetch_video_info(
     base_url: str,
     video_id: str,
 ) -> dict | None:
-    """Fetch video metadata from Invidious."""
+    """Fetch video metadata from Invidious.
+
+    local=true makes Invidious return its own /videoplayback URLs instead of direct
+    googlevideo.com ones, so playback goes through Invidious, never straight to YouTube.
+    """
     try:
-        r = await client.get(f"{base_url.rstrip('/')}/api/v1/videos/{video_id}")
+        r = await client.get(
+            f"{base_url.rstrip('/')}/api/v1/videos/{video_id}",
+            params={"local": "true"},
+        )
         if r.status_code != 200:
             return None
         return r.json()
@@ -818,13 +854,7 @@ async def watch(request: Request, video_id: str, channel: str | None = None):
             invidious_embed_url = (
                 f"{invidious_url}/embed/{video_id}?autoplay=1&related_videos=false&comments=false"
             )
-    else:
-        url = await _get_ytdlp_stream_url(video_id)
-        if url:
-            if "m3u8" in url:
-                hls_url = base + f"/live-hls/{video_id}"
-            else:
-                vod_url = base + f"/video/{video_id}"
+    # Otherwise Invidious has no stream for it: the page shows "couldn't be loaded".
 
     from urllib.parse import quote
 
