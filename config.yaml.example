@@ -1,7 +1,7 @@
 kid_name: "YourKid"
 
 # Invidious: catalog + ad-free playback. Use your instance URL.
-# Falls back to yt-dlp stream proxy if Invidious can't serve a video.
+# All playback goes through Invidious, except live cams (yt-dlp; Invidious can't serve live).
 invidious_url: "https://your-invidious-instance.example.com"
 
 # Minimum video duration in seconds — filters out Shorts
