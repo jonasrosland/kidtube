@@ -110,9 +110,11 @@ async def _spotify_access_token(client: httpx.AsyncClient, music: dict, state: d
     )
     r.raise_for_status()
     data = r.json()
-    # Spotify may rotate the refresh token; keep the newest one.
-    if data.get("refresh_token"):
+    # Spotify may rotate the refresh token and revoke the old one. Save the new one now: if a
+    # later step of the sync fails, the old token in the state file would no longer work.
+    if data.get("refresh_token") and data["refresh_token"] != refresh_token:
         state["spotify_refresh_token"] = data["refresh_token"]
+        save_state(state)
     return data["access_token"]
 
 
@@ -362,6 +364,10 @@ async def sync(cfg: dict) -> dict:
         token = await _spotify_access_token(client, music, state)
         tracks = await fetch_spotify_tracks(client, token, music["spotify_playlist"])
     log.info("Spotify playlist has %d tracks", len(tracks))
+    if not tracks:
+        # Far more likely a Spotify API change or a bad response than a playlist emptied on
+        # purpose. Syncing it would delete every video from the Music playlist.
+        raise RuntimeError("Spotify returned no tracks; leaving the Music playlist unchanged")
     # Blocked songs are treated as if they weren't on the playlist: never searched, and removed.
     tracks = [t for t in tracks if not _is_track_blocked(music, t)]
 
