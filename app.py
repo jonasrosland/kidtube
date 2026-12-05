@@ -265,12 +265,19 @@ async def video_proxy(video_id: str, request: Request):
     video_id = _normalize_video_id(video_id) or video_id
     cfg = load_config()
     invidious_url = cfg.get("invidious_url", "").rstrip("/") or None
-    upstream = await _get_vod_upstream_url(video_id, invidious_url)
-    if not upstream:
-        return JSONResponse({"error": "Could not extract stream"}, status_code=502)
-    if "m3u8" in upstream:
-        return JSONResponse({"error": "Use live player for HLS streams"}, status_code=400)
-    return await _proxy_stream(request, upstream)
+    for attempt in range(2):
+        upstream = await _get_vod_upstream_url(video_id, invidious_url)
+        if not upstream:
+            return JSONResponse({"error": "Could not extract stream"}, status_code=502)
+        if "m3u8" in upstream:
+            return JSONResponse({"error": "Use live player for HLS streams"}, status_code=400)
+        response = await _proxy_stream(request, upstream)
+        if response.status_code != 502:
+            return response
+        # The cached stream URL stopped working (expired, or Invidious restarted). Drop it
+        # and resolve a fresh one once, instead of failing until the cache entry expires.
+        _vod_upstream_cache.pop(video_id, None)
+    return response
 
 
 def _is_live_stream_url(url: str) -> bool:
@@ -284,7 +291,10 @@ async def _get_live_stream(client: httpx.AsyncClient, url: str) -> httpx.Respons
     for _ in range(5):
         if not _is_live_stream_url(url):
             return None
-        r = await client.get(url)
+        try:
+            r = await client.get(url)
+        except httpx.HTTPError:
+            return None
         if not r.is_redirect:
             return r
         url = urljoin(url, r.headers.get("location", ""))
@@ -308,7 +318,9 @@ async def _is_live_video(video_id: str) -> bool:
 async def live_hls_proxy(request: Request, video_id: str, url: str | None = None):
     """Proxy live HLS playlists and segments, found by yt-dlp (Invidious can't serve live)."""
     video_id = _normalize_video_id(video_id) or video_id
-    proxy_base = f"{str(request.base_url).rstrip('/')}/live-hls/{video_id}"
+    # Relative to the site root: request.base_url is http:// behind Caddy (uvicorn ignores
+    # X-Forwarded-Proto from non-local proxies), which is mixed content on the https page.
+    proxy_base = f"/live-hls/{quote(video_id, safe='')}"
     if url is not None and not _is_live_stream_url(url):
         return JSONResponse({"error": "Not a live stream URL"}, status_code=400)
     if url is None and not await _is_live_video(video_id):
@@ -473,7 +485,7 @@ async def _resolve_channel_id(client: httpx.AsyncClient, base_url: str, identifi
             return None
         data = r.json()
         return data.get("ucid")
-    except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ConnectError):
+    except (httpx.HTTPError, ValueError):  # any network or protocol error, or a non-JSON body
         return None
 
 
@@ -513,7 +525,7 @@ async def _fetch_playlist_invidious(
             if len(pl_videos) < 100:  # Invidious typically returns up to 100 per page
                 break
             page += 1
-    except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ConnectError):
+    except (httpx.HTTPError, ValueError):  # any network or protocol error, or a non-JSON body
         pass
     return videos
 
@@ -561,7 +573,7 @@ async def _fetch_channel_videos_invidious(
             continuation = data.get("continuation")
             if not continuation:
                 break
-    except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ConnectError):
+    except (httpx.HTTPError, ValueError):  # any network or protocol error, or a non-JSON body
         pass
     return videos
 
@@ -584,7 +596,7 @@ async def _fetch_video_info(
         if r.status_code != 200:
             return None
         return r.json()
-    except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ConnectError):
+    except (httpx.HTTPError, ValueError):  # any network or protocol error, or a non-JSON body
         return None
 
 
@@ -609,7 +621,7 @@ async def _fetch_channel_live_video(
             for v in r.json().get("latestVideos", []):
                 if v.get("liveNow"):
                     return v
-    except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ConnectError):
+    except (httpx.HTTPError, ValueError):  # any network or protocol error, or a non-JSON body
         pass
     return None
 
@@ -665,7 +677,23 @@ async def fetch_live_cams(invidious_url: str, cams: list[dict]) -> list[dict]:
     if not invidious_url or not cams:
         return []
     async with httpx.AsyncClient(timeout=INVIDIOUS_TIMEOUT) as client:
-        return [await _resolve_live_cam(client, invidious_url, cam) for cam in cams]
+        results = await asyncio.gather(
+            *(_resolve_live_cam(client, invidious_url, cam) for cam in cams),
+            return_exceptions=True,
+        )
+    # One cam failing must not blank the page: show it as offline instead.
+    return [
+        result if not isinstance(result, BaseException) else {
+            "id": None,
+            "name": cam.get("name", "Live Cam"),
+            "emoji": cam.get("emoji", "🎥"),
+            "title": cam.get("name", "Live Cam"),
+            "thumbnail": cam.get("thumbnail", ""),
+            "live": False,
+            "offline": True,
+        }
+        for cam, result in zip(cams, results)
+    ]
 
 
 async def fetch_channel_videos(
@@ -703,6 +731,8 @@ async def fetch_channel_videos(
             await _enrich_suspicious_publish_dates(client, invidious_url, videos)
             return videos
 
+        if not channel.get("id"):
+            return []  # a playlists-only channel with no playlist picked (or a bad one)
         channel_id = await _resolve_channel_id(client, invidious_url, channel["id"])
         if not channel_id:
             return []
@@ -797,7 +827,7 @@ async def random_episode(channel: str, playlist: str | None = None):
     min_dur = ch.get("min_duration_seconds", cfg.get("min_duration_seconds", 60))
     playlist_id = playlist
 
-    if "playlists" in ch and not playlist_id:
+    if ch.get("playlists") and not playlist_id:
         playlist_id = random.choice(ch["playlists"])["id"]
 
     videos = await fetch_channel_videos(ch, invidious_url, count, min_dur, playlist_id=playlist_id)
@@ -820,8 +850,6 @@ async def random_episode(channel: str, playlist: str | None = None):
 @app.get("/cams")
 async def live_cams_redirect():
     """Legacy URL — live cams live on the home page as a channel pill."""
-    from fastapi.responses import RedirectResponse
-    from urllib.parse import quote
 
     cfg = load_config()
     name = live_cams_channel_name(cfg) or "Live Cams"
@@ -843,20 +871,20 @@ async def watch(request: Request, video_id: str, channel: str | None = None):
             video_info = await _fetch_video_info(client, invidious_url, video_id)
 
     is_live = bool(video_info and video_info.get("liveNow")) or _is_configured_live_cam(cfg, video_id)
-    base = str(request.base_url).rstrip("/")
-    vod_url: str | None = None
+    # Relative player URLs: request.base_url is http:// behind Caddy (uvicorn ignores
+    # X-Forwarded-Proto from non-local proxies), which is mixed content on the https page.
+    safe_id = quote(video_id, safe="")
     if is_live:
-        hls_url = base + f"/live-hls/{video_id}"
+        hls_url = f"/live-hls/{safe_id}"
     elif invidious_url and video_info and _invidious_embeddable(video_info):
         if _pick_invidious_stream_url(invidious_url, video_info, video_id):
-            vod_url = base + f"/video/{video_id}"
+            vod_url = f"/video/{safe_id}"
         else:
             invidious_embed_url = (
                 f"{invidious_url}/embed/{video_id}?autoplay=1&related_videos=false&comments=false"
             )
     # Otherwise Invidious has no stream for it: the page shows "couldn't be loaded".
 
-    from urllib.parse import quote
 
     if channel:
         back_href = f"/?channel={quote(channel)}"
