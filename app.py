@@ -19,6 +19,11 @@ CONFIG_PATH = Path(__file__).parent / "config.yaml"
 
 INVIDIOUS_TIMEOUT = 60.0  # Large channels can be slow
 _ytdlp_hls_cache: dict[str, tuple[str, float]] = {}
+# One lookup per live video at a time: viewers who arrive together share its result.
+_ytdlp_hls_locks: dict[str, asyncio.Lock] = {}
+# Each yt-dlp run is a Python process of about 100 MB; cap how many run at once.
+YTDLP_TIMEOUT = 15.0
+_ytdlp_slots = asyncio.Semaphore(3)
 _vod_upstream_cache: dict[str, tuple[str, float]] = {}
 VOD_UPSTREAM_TTL = 3600.0
 
@@ -86,20 +91,32 @@ templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
 
 
 async def _run_ytdlp(args: list[str]) -> str | None:
-    """Run yt-dlp and return its first output line if it is a URL."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "yt-dlp",
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
-        lines = stdout.decode().strip().splitlines()
-        url = lines[0].strip() if lines else ""
-        return url if url.startswith("http") else None
-    except Exception:
-        return None
+    """Run yt-dlp and return its first output line if it is a URL.
+
+    A run that outlives YTDLP_TIMEOUT is killed: wait_for alone only stops waiting, and the
+    process would keep running in the background.
+    """
+    async with _ytdlp_slots:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "yt-dlp",
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError:
+            return None
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=YTDLP_TIMEOUT)
+        except asyncio.TimeoutError:
+            return None
+        finally:  # also runs when the request is cancelled
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+    lines = stdout.decode(errors="replace").strip().splitlines()
+    url = lines[0].strip() if lines else ""
+    return url if url.startswith("http") else None
 
 
 async def _get_ytdlp_live_master_url(video_id: str) -> str | None:
@@ -122,16 +139,22 @@ async def _get_ytdlp_live_master_url(video_id: str) -> str | None:
 
 
 async def _get_ytdlp_hls_url(video_id: str, *, force_refresh: bool = False) -> str | None:
-    """Get a fresh HLS playlist URL for a live stream, with short-lived cache."""
-    now = time.monotonic()
-    if not force_refresh and video_id in _ytdlp_hls_cache:
-        url, expires = _ytdlp_hls_cache[video_id]
-        if expires > now:
-            return url
-    url = await _get_ytdlp_live_master_url(video_id)
-    if url:
-        _ytdlp_hls_cache[video_id] = (url, now + 45)
-    return url
+    """Get a fresh HLS playlist URL for a live stream, with short-lived cache.
+
+    Requests for the same video wait on one yt-dlp run. A forced refresh that finds the cache
+    renewed while it waited uses that new URL instead of running yt-dlp again.
+    """
+    started = time.monotonic()
+    lock = _ytdlp_hls_locks.setdefault(video_id, asyncio.Lock())
+    async with lock:
+        now = time.monotonic()
+        cached = _ytdlp_hls_cache.get(video_id)
+        if cached and cached[1] > now and (not force_refresh or cached[1] - 45 > started):
+            return cached[0]
+        url = await _get_ytdlp_live_master_url(video_id)
+        if url:
+            _ytdlp_hls_cache[video_id] = (url, time.monotonic() + 45)
+        return url
 
 
 _HLS_URI_ATTR = re.compile(r'URI="([^"]+)"')
@@ -332,7 +355,6 @@ async def live_hls_proxy(request: Request, video_id: str, url: str | None = None
     async with httpx.AsyncClient(follow_redirects=False, timeout=30) as client:
         r = await _get_live_stream(client, fetch_url)
         if r is not None and r.status_code in {403, 410} and not url:
-            _ytdlp_hls_cache.pop(video_id, None)
             fetch_url = await _get_ytdlp_hls_url(video_id, force_refresh=True)
             if not fetch_url:
                 return JSONResponse({"error": "Live stream expired"}, status_code=502)
