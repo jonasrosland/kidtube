@@ -1,13 +1,13 @@
 # KidTube
 
-Kid-focused YouTube frontend. Curated channels, no Shorts, simple UI. Uses Invidious for the catalog and all video playback. Live cams are the one exception: Invidious cannot serve live streams yet (iv-org/invidious-companion#7), so kidtube finds their HLS playlists with yt-dlp and proxies them.
+Kid-focused YouTube frontend. Curated channels, no Shorts, simple UI. Uses Invidious for the catalog and all video playback. Videos play in Invidious's SABR embed player, which fetches them in the browser and needs no Invidious companion or PO token. Live cams are the one exception: Invidious cannot serve live streams yet (iv-org/invidious-companion#7), so kidtube finds their HLS playlists with yt-dlp and proxies them.
 
 ![KidTube screenshot](screenshots/image.png)
 
 ## Requirements
 
 - Docker & Docker Compose
-- Invidious instance URL
+- Invidious instance URL, version 2026.12.14 or later (the first with the SABR player)
 
 ## Setup
 

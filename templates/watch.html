@@ -22,16 +22,14 @@
   <div class="player-wrapper">
     {% if hls_url %}
     <video id="player" controls autoplay playsinline webkit-playsinline class="video-player"></video>
-    {% elif vod_url %}
-    <video id="player" controls playsinline webkit-playsinline preload="auto" class="video-player">
-      <source src="{{ vod_url }}" type="video/mp4">
-      Your browser does not support the video tag.
-    </video>
     {% elif invidious_embed_url %}
+    {# No allow-popups or allow-top-navigation: the embed's title links to the full
+       Invidious watch page (search, related videos), so it must not open. #}
     <iframe
       id="player-embed"
       src="{{ invidious_embed_url }}"
-      allow="autoplay; encrypted-media"
+      sandbox="allow-scripts allow-same-origin"
+      allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
       allowfullscreen>
     </iframe>
     {% else %}
