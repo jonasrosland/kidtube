@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, quote, urljoin, urlparse
 import httpx
 import yaml
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -24,8 +24,6 @@ _ytdlp_hls_locks: dict[str, asyncio.Lock] = {}
 # Each yt-dlp run is a Python process of about 100 MB; cap how many run at once.
 YTDLP_TIMEOUT = 15.0
 _ytdlp_slots = asyncio.Semaphore(3)
-_vod_upstream_cache: dict[str, tuple[str, float]] = {}
-VOD_UPSTREAM_TTL = 3600.0
 
 
 def load_config() -> dict:
@@ -197,110 +195,6 @@ def _is_configured_live_cam(cfg: dict, video_id: str) -> bool:
             return True
     return False
 
-
-def _invidious_embeddable(video_info: dict) -> bool:
-    """True if Invidious embed player can play this VOD."""
-    return bool(video_info.get("formatStreams") or video_info.get("adaptiveFormats"))
-
-
-def _pick_invidious_stream_url(base_url: str, video_info: dict, video_id: str) -> str | None:
-    """Best progressive stream URL for proxied <video> playback, served by Invidious.
-
-    video_info comes from the API with local=true, so stream URLs are Invidious paths
-    (/videoplayback?...). An absolute URL would point straight at YouTube: skip it.
-    """
-    base = base_url.rstrip("/")
-    streams = video_info.get("formatStreams") or []
-    preferred = [s for s in streams if "mp4" in s.get("type", "") or "webm" in s.get("type", "")]
-    for stream in preferred + streams:
-        url = stream.get("url") or ""
-        if url.startswith("/"):
-            return base + url
-    if video_info.get("adaptiveFormats"):
-        return None
-    return f"{base}/latest_version?id={video_id}&local=true"
-
-
-async def _get_vod_upstream_url(video_id: str, invidious_url: str | None) -> str | None:
-    """Resolve a direct upstream URL for a VOD, with short-lived cache."""
-    now = time.monotonic()
-    cached = _vod_upstream_cache.get(video_id)
-    if cached and cached[1] > now:
-        return cached[0]
-
-    upstream: str | None = None
-    if invidious_url:
-        async with httpx.AsyncClient(timeout=10) as client:
-            info = await _fetch_video_info(client, invidious_url, video_id)
-            if info and _invidious_embeddable(info):
-                upstream = _pick_invidious_stream_url(invidious_url, info, video_id)
-
-    if upstream:
-        _vod_upstream_cache[video_id] = (upstream, now + VOD_UPSTREAM_TTL)
-    return upstream
-
-
-async def _proxy_stream(request: Request, upstream: str) -> Response | StreamingResponse:
-    """Proxy a remote video stream, forwarding Range requests for seeking."""
-    range_header = request.headers.get("range")
-    req_headers = {"Range": range_header} if range_header else {}
-
-    # Stream the body as it arrives: browsers ask for "bytes=0-", the whole file, and
-    # buffering it delayed the first byte until the full video was downloaded.
-    client = httpx.AsyncClient(timeout=60, follow_redirects=True)
-    try:
-        r = await client.send(client.build_request("GET", upstream, headers=req_headers), stream=True)
-    except httpx.HTTPError:
-        await client.aclose()
-        return JSONResponse({"error": "Upstream stream unavailable"}, status_code=502)
-    if r.status_code >= 400:
-        await r.aclose()
-        await client.aclose()
-        return JSONResponse({"error": "Upstream stream unavailable"}, status_code=502)
-
-    passthrough = {
-        key: value
-        for key, value in r.headers.items()
-        if key.lower() in {"content-type", "content-length", "content-range", "accept-ranges"}
-    }
-    if "accept-ranges" not in {k.lower() for k in passthrough}:
-        passthrough["Accept-Ranges"] = "bytes"
-
-    async def body():
-        try:
-            async for chunk in r.aiter_raw():
-                yield chunk
-        finally:
-            await r.aclose()
-            await client.aclose()
-
-    return StreamingResponse(
-        body(),
-        status_code=r.status_code,
-        headers=passthrough,
-        media_type=passthrough.get("content-type", "video/mp4"),
-    )
-
-
-@app.get("/video/{video_id}")
-async def video_proxy(video_id: str, request: Request):
-    """Same-origin VOD proxy so the browser can seek and resume reliably."""
-    video_id = _normalize_video_id(video_id) or video_id
-    cfg = load_config()
-    invidious_url = cfg.get("invidious_url", "").rstrip("/") or None
-    for attempt in range(2):
-        upstream = await _get_vod_upstream_url(video_id, invidious_url)
-        if not upstream:
-            return JSONResponse({"error": "Could not extract stream"}, status_code=502)
-        if "m3u8" in upstream:
-            return JSONResponse({"error": "Use live player for HLS streams"}, status_code=400)
-        response = await _proxy_stream(request, upstream)
-        if response.status_code != 502:
-            return response
-        # The cached stream URL stopped working (expired, or Invidious restarted). Drop it
-        # and resolve a fresh one once, instead of failing until the cache entry expires.
-        _vod_upstream_cache.pop(video_id, None)
-    return response
 
 
 def _is_live_stream_url(url: str) -> bool:
@@ -884,29 +778,29 @@ async def watch(request: Request, video_id: str, channel: str | None = None):
     cfg = load_config()
     invidious_url: str | None = cfg.get("invidious_url", "").rstrip("/") or None
     hls_url: str | None = None
-    vod_url: str | None = None
     invidious_embed_url: str | None = None
 
+    # The API is asked only whether the video is live. When it fails (YouTube rejects
+    # the companion's PO token, iv-org/invidious-companion#413), the embed still plays.
     video_info: dict | None = None
     if invidious_url:
         async with httpx.AsyncClient(timeout=10) as client:
             video_info = await _fetch_video_info(client, invidious_url, video_id)
 
     is_live = bool(video_info and video_info.get("liveNow")) or _is_configured_live_cam(cfg, video_id)
-    # Relative player URLs: request.base_url is http:// behind Caddy (uvicorn ignores
-    # X-Forwarded-Proto from non-local proxies), which is mixed content on the https page.
     safe_id = quote(video_id, safe="")
     if is_live:
+        # Relative URL: request.base_url is http:// behind Caddy (uvicorn ignores
+        # X-Forwarded-Proto from non-local proxies), which is mixed content on the https page.
         hls_url = f"/live-hls/{safe_id}"
-    elif invidious_url and video_info and _invidious_embeddable(video_info):
-        if _pick_invidious_stream_url(invidious_url, video_info, video_id):
-            vod_url = f"/video/{safe_id}"
-        else:
-            invidious_embed_url = (
-                f"{invidious_url}/embed/{video_id}?autoplay=1&related_videos=false&comments=false"
-            )
-    # Otherwise Invidious has no stream for it: the page shows "couldn't be loaded".
-
+    elif invidious_url:
+        # Invidious's SABR player fetches the video in the browser through Invidious's
+        # /proxy route, with no companion or PO token (iv-org/invidious#5814).
+        invidious_embed_url = (
+            f"{invidious_url}/embed/{safe_id}?quality=sabr&autoplay=1"
+            "&related_videos=false&comments=false&continue=false"
+        )
+    # Otherwise no Invidious is configured: the page shows "couldn't be loaded".
 
     if channel:
         back_href = f"/?channel={quote(channel)}"
@@ -920,7 +814,6 @@ async def watch(request: Request, video_id: str, channel: str | None = None):
         "video_id": video_id,
         "is_live": is_live,
         "hls_url": hls_url,
-        "vod_url": vod_url,
         "invidious_embed_url": invidious_embed_url,
         "channels": get_channels(cfg),
         "kid_name": cfg.get("kid_name", "Kid"),
