@@ -218,6 +218,54 @@ async def _get_live_stream(client: httpx.AsyncClient, url: str) -> httpx.Respons
     return None
 
 
+# The YouTube client that Invidious's SABR player uses (PLAYER_CLIENT in its sabr_player.js).
+_SABR_CLIENT = {"clientName": "VISIONOS", "clientVersion": "1.02", "hl": "en", "gl": "US"}
+_SABR_CLIENT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 "
+        "(KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+    ),
+    "X-YouTube-Client-Name": "101",
+    "X-YouTube-Client-Version": "1.02",
+}
+
+
+async def _is_blocked_in_sabr(video_id: str) -> bool:
+    """True when YouTube refuses to play this video in Invidious's SABR player.
+
+    YouTube answers UNPLAYABLE ("This video is not available") to that player's client for
+    videos marked "made for kids". The embed is on another origin, so the watch page can't
+    see its error; ask YouTube the same question before choosing a player. Any other answer,
+    or a failed check, counts as not blocked and keeps the default player.
+    """
+    api = "https://www.youtube.com/youtubei/v1"
+    params = {"prettyPrint": "false"}
+    try:
+        async with httpx.AsyncClient(timeout=5, headers=_SABR_CLIENT_HEADERS) as client:
+            # Without a visitor ID, YouTube asks playable videos to "confirm you're not a bot".
+            r = await client.post(
+                f"{api}/visitor_id", params=params, json={"context": {"client": _SABR_CLIENT}}
+            )
+            r.raise_for_status()
+            visitor = r.json()["responseContext"]["visitorData"]
+            r = await client.post(
+                f"{api}/player",
+                params=params,
+                headers={"X-Goog-Visitor-Id": visitor},
+                json={
+                    "context": {"client": {**_SABR_CLIENT, "visitorData": visitor}},
+                    "videoId": video_id,
+                    "contentCheckOk": True,
+                    "racyCheckOk": True,
+                },
+            )
+            r.raise_for_status()
+            return r.json()["playabilityStatus"]["status"] == "UNPLAYABLE"
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+        print(f"SABR check failed for {video_id}, using SABR: {e!r}", flush=True)
+        return False
+
+
 async def _is_live_video(video_id: str) -> bool:
     """True for a configured live cam, or a video Invidious reports as live now."""
     cfg = load_config()
@@ -795,9 +843,11 @@ async def watch(request: Request, video_id: str, channel: str | None = None):
         hls_url = f"/live-hls/{safe_id}"
     elif invidious_url:
         # Invidious's SABR player fetches the video in the browser through Invidious's
-        # /proxy route, with no companion or PO token (iv-org/invidious#5814).
+        # /proxy route, with no companion or PO token (iv-org/invidious#5814). The DASH
+        # player needs the companion, so it only plays what YouTube blocks in SABR.
+        quality = "dash" if await _is_blocked_in_sabr(video_id) else "sabr"
         invidious_embed_url = (
-            f"{invidious_url}/embed/{safe_id}?quality=sabr&autoplay=1"
+            f"{invidious_url}/embed/{safe_id}?quality={quality}&autoplay=1"
             "&related_videos=false&comments=false&continue=false"
         )
     # Otherwise no Invidious is configured: the page shows "couldn't be loaded".
