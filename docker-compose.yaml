@@ -8,6 +8,4 @@ services:
     volumes:
       - ./config.yaml:/app/config.yaml:ro
       - ./data:/app/data
-    dns:
-      - 10.1.1.1
     restart: unless-stopped

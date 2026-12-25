@@ -1,6 +1,6 @@
 # KidTube — Future Plan
 
-KidTube is a kid-focused YouTube frontend: curated channels, no Shorts, simple UI, ad-free playback via Invidious (with yt-dlp fallback). This document outlines a phased roadmap for new features, with an emphasis on **safe social sharing** that keeps parents in control.
+KidTube is a kid-focused YouTube frontend: curated channels, no Shorts, simple UI, ad-free playback via Invidious (live cams via yt-dlp). This document outlines a phased roadmap for new features, with an emphasis on **safe social sharing** that keeps parents in control.
 
 ---
 
@@ -26,7 +26,7 @@ A home-first video experience where kids can discover and enjoy trusted content,
 | Shorts filter (`min_duration_seconds`) | ✅ |
 | Live animal cams | ✅ |
 | Personalized branding (`kid_name`) | ✅ |
-| Invidious playback + yt-dlp fallback | ✅ |
+| Invidious playback, live cams via yt-dlp | ✅ |
 | Season/playlist picker | ✅ |
 | Mobile-friendly responsive UI | ✅ |
 
@@ -119,7 +119,7 @@ sharing:
 
 ```yaml
 profiles:
-  - name: "Aurora"
+  - name: "YourKid"
     avatar: "🦄"
     theme: "purple"
   - name: "Leo"
