@@ -44,3 +44,11 @@ State (refresh token, song → video matches, playlist ID) lives in `./data/musi
 
 ## AI use
 This was built with AI assistance (Cursor and Composer 1.5)
+
+## Run the tests
+
+The tests replace YouTube and Invidious with fakes, so they need no network or config:
+
+```bash
+docker run --rm -v "$PWD:/src:ro" -w /src python:3.13-slim sh -c 'pip install -q -r requirements-dev.txt && pytest -q -p no:cacheprovider'
+```

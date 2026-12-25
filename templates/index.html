@@ -80,6 +80,12 @@
   {% if selected_playlist and selected_playlists %}
   <a href="/?channel={{ selected_channel | urlencode }}" class="back-btn season-back">← Change season</a>
   {% endif %}
+  {% if load_failed %}
+  <section class="welcome">
+    <h2>These videos couldn't be loaded</h2>
+    <p class="welcome-hint">Try again in a little while, or pick another channel.</p>
+  </section>
+  {% endif %}
   {% if videos %}
   <a href="/random?channel={{ selected_channel | urlencode }}{% if selected_playlist %}&amp;playlist={{ selected_playlist | urlencode }}{% endif %}" class="random-btn">🎲 Random episode</a>
   {% endif %}
