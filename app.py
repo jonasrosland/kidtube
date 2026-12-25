@@ -4,6 +4,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 import httpx
@@ -18,12 +19,18 @@ import music_sync
 CONFIG_PATH = Path(__file__).parent / "config.yaml"
 
 INVIDIOUS_TIMEOUT = 60.0  # Large channels can be slow
+# IDs of every video and cam shown so far. /watch and /live-hls play only these.
+_listed_ids: set[str] = set()
 _ytdlp_hls_cache: dict[str, tuple[str, float]] = {}
 # One lookup per live video at a time: viewers who arrive together share its result.
 _ytdlp_hls_locks: dict[str, asyncio.Lock] = {}
 # Each yt-dlp run is a Python process of about 100 MB; cap how many run at once.
 YTDLP_TIMEOUT = 15.0
 _ytdlp_slots = asyncio.Semaphore(3)
+
+
+class InvidiousError(Exception):
+    """Invidious could not be reached or answered with an error."""
 
 
 def load_config() -> dict:
@@ -230,13 +237,18 @@ _SABR_CLIENT_HEADERS = {
 }
 
 
-async def _is_blocked_in_sabr(video_id: str) -> bool:
-    """True when YouTube refuses to play this video in Invidious's SABR player.
+class VideoCheck(NamedTuple):
+    is_live: bool
+    blocked_in_sabr: bool
 
-    YouTube answers UNPLAYABLE ("This video is not available") to that player's client for
+
+async def _check_video(video_id: str) -> VideoCheck:
+    """Ask YouTube whether a video is live, and whether it refuses it to the SABR player.
+
+    YouTube answers UNPLAYABLE ("This video is not available") to the SABR player's client for
     videos marked "made for kids". The embed is on another origin, so the watch page can't
-    see its error; ask YouTube the same question before choosing a player. Any other answer,
-    or a failed check, counts as not blocked and keeps the default player.
+    see its error; ask YouTube the same question before choosing a player. If the check
+    fails, Invidious says whether the video is live, and SABR stays the player.
     """
     api = "https://www.youtube.com/youtubei/v1"
     params = {"prettyPrint": "false"}
@@ -260,23 +272,53 @@ async def _is_blocked_in_sabr(video_id: str) -> bool:
                 },
             )
             r.raise_for_status()
-            return r.json()["playabilityStatus"]["status"] == "UNPLAYABLE"
+            data = r.json()
+            status = data["playabilityStatus"]["status"]
+            if status not in {"OK", "UNPLAYABLE"}:  # these leave out whether it is live
+                raise ValueError(f"YouTube answered {status}")
+            return VideoCheck(
+                is_live=bool(data["videoDetails"].get("isLive")),
+                blocked_in_sabr=status == "UNPLAYABLE",
+            )
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
-        print(f"SABR check failed for {video_id}, using SABR: {e!r}", flush=True)
-        return False
+        print(f"YouTube check failed for {video_id}, asking Invidious: {e!r}", flush=True)
+
+    invidious_url = load_config().get("invidious_url", "").rstrip("/")
+    info = None
+    if invidious_url:
+        async with httpx.AsyncClient(timeout=10) as client:
+            info = await _fetch_video_info(client, invidious_url, video_id)
+    return VideoCheck(is_live=bool(info and info.get("liveNow")), blocked_in_sabr=False)
 
 
 async def _is_live_video(video_id: str) -> bool:
-    """True for a configured live cam, or a video Invidious reports as live now."""
-    cfg = load_config()
-    if _is_configured_live_cam(cfg, video_id):
+    """True for a configured live cam, or a video that is live now."""
+    if _is_configured_live_cam(load_config(), video_id):
+        return True
+    return (await _check_video(video_id)).is_live
+
+
+async def _is_listed(cfg: dict, video_id: str, channel: str | None = None) -> bool:
+    """True if the video is on one of KidTube's pages, so only curated videos play.
+
+    _listed_ids is empty after a restart. For an open page or a bookmark from before it,
+    read the lists of the channel in the link again. Raises InvidiousError if that fails.
+    """
+    if video_id in _listed_ids or _is_configured_live_cam(cfg, video_id):
         return True
     invidious_url = cfg.get("invidious_url", "").rstrip("/")
-    if not invidious_url:
+    if not channel or not invidious_url:
         return False
-    async with httpx.AsyncClient(timeout=10) as client:
-        info = await _fetch_video_info(client, invidious_url, video_id)
-    return bool(info and info.get("liveNow"))
+    if channel == live_cams_channel_name(cfg):
+        await fetch_live_cams(invidious_url, cfg.get("live_cams", []))
+    elif ch := next((c for c in get_channels(cfg) if c["name"] == channel), None):
+        count, min_dur = _list_limits(cfg, ch)
+        playlist_ids = [p["id"] for p in ch.get("playlists", [])] or [None]
+        await asyncio.gather(*(
+            fetch_channel_videos(ch, invidious_url, count, min_dur, playlist_id=playlist_id)
+            for playlist_id in playlist_ids
+        ))
+    return video_id in _listed_ids
 
 
 @app.get("/live-hls/{video_id}")
@@ -288,7 +330,7 @@ async def live_hls_proxy(request: Request, video_id: str, url: str | None = None
     proxy_base = f"/live-hls/{quote(video_id, safe='')}"
     if url is not None and not _is_live_stream_url(url):
         return JSONResponse({"error": "Not a live stream URL"}, status_code=400)
-    if url is None and not await _is_live_video(video_id):
+    if url is None and not (await _is_listed(load_config(), video_id) and await _is_live_video(video_id)):
         return JSONResponse({"error": "Not a live stream"}, status_code=404)
     fetch_url = url or await _get_ytdlp_hls_url(video_id)
     if not fetch_url:
@@ -435,6 +477,16 @@ def _channel_videos_are_mislabeled(items: list[dict]) -> bool:
     )
 
 
+async def _get_json(client: httpx.AsyncClient, url: str, params: dict) -> dict:
+    """GET JSON from Invidious. Raises InvidiousError on any failure."""
+    try:
+        r = await client.get(url, params=params)
+        r.raise_for_status()
+        return r.json()
+    except (httpx.HTTPError, ValueError) as e:  # ValueError: the body isn't JSON
+        raise InvidiousError(f"{url}: {e!r}") from e
+
+
 async def _resolve_channel_id(client: httpx.AsyncClient, base_url: str, identifier: str) -> str | None:
     """Resolve handle (@peppapigtales) or channel ID via Invidious. Returns ucid or None."""
     identifier = identifier.strip()
@@ -442,15 +494,12 @@ async def _resolve_channel_id(client: httpx.AsyncClient, base_url: str, identifi
         identifier = identifier[1:]
     if _is_channel_id(identifier):
         return identifier
-    try:
-        url = f"{base_url.rstrip('/')}/api/v1/resolveurl"
-        r = await client.get(url, params={"url": f"https://www.youtube.com/@{identifier}"})
-        if r.status_code != 200:
-            return None
-        data = r.json()
-        return data.get("ucid")
-    except (httpx.HTTPError, ValueError):  # any network or protocol error, or a non-JSON body
-        return None
+    data = await _get_json(
+        client,
+        f"{base_url.rstrip('/')}/api/v1/resolveurl",
+        {"url": f"https://www.youtube.com/@{identifier}"},
+    )
+    return data.get("ucid")
 
 
 async def _fetch_playlist_invidious(
@@ -467,13 +516,9 @@ async def _fetch_playlist_invidious(
     page = 1
     try:
         while len(videos) < count:
-            r = await client.get(
-                f"{base_url.rstrip('/')}/api/v1/playlists/{playlist_id}",
-                params={"page": page},
+            data = await _get_json(
+                client, f"{base_url.rstrip('/')}/api/v1/playlists/{playlist_id}", {"page": page}
             )
-            if r.status_code != 200:
-                break
-            data = r.json()
             pl_videos = data.get("videos", [])
             if not pl_videos:
                 break
@@ -489,8 +534,10 @@ async def _fetch_playlist_invidious(
             if len(pl_videos) < 100:  # Invidious typically returns up to 100 per page
                 break
             page += 1
-    except (httpx.HTTPError, ValueError):  # any network or protocol error, or a non-JSON body
-        pass
+    except InvidiousError:
+        if not videos:
+            raise
+        # A later page failed: show the videos from the earlier ones.
     return videos
 
 
@@ -511,10 +558,7 @@ async def _fetch_channel_videos_invidious(
             params = {"sort_by": "newest"}
             if continuation:
                 params["continuation"] = continuation
-            r = await client.get(url, params=params)
-            if r.status_code != 200:
-                break
-            data = r.json()
+            data = await _get_json(client, url, params)
             ch_videos = data.get("videos", [])
             if not ch_videos:
                 break
@@ -537,8 +581,10 @@ async def _fetch_channel_videos_invidious(
             continuation = data.get("continuation")
             if not continuation:
                 break
-    except (httpx.HTTPError, ValueError):  # any network or protocol error, or a non-JSON body
-        pass
+    except InvidiousError:
+        if not videos:
+            raise
+        # A later page failed: show the videos from the earlier ones.
     return videos
 
 
@@ -602,7 +648,10 @@ async def _resolve_live_cam(
     channel_id = cam.get("channel_id")
 
     if not video_id and channel_id:
-        channel_id = await _resolve_channel_id(client, base_url, channel_id) or channel_id
+        try:
+            channel_id = await _resolve_channel_id(client, base_url, channel_id) or channel_id
+        except InvidiousError:
+            pass  # the lookup below then finds no stream, and the cam shows as offline
         live = await _fetch_channel_live_video(client, base_url, channel_id)
         if live:
             video_id = live.get("videoId")
@@ -645,6 +694,9 @@ async def fetch_live_cams(invidious_url: str, cams: list[dict]) -> list[dict]:
             *(_resolve_live_cam(client, invidious_url, cam) for cam in cams),
             return_exceptions=True,
         )
+    _listed_ids.update(
+        cam["id"] for cam in results if not isinstance(cam, BaseException) and cam["id"]
+    )
     # One cam failing must not blank the page: show it as offline instead.
     return [
         result if not isinstance(result, BaseException) else {
@@ -660,12 +712,34 @@ async def fetch_live_cams(invidious_url: str, cams: list[dict]) -> list[dict]:
     ]
 
 
+def _list_limits(cfg: dict, channel: dict) -> tuple[int, int]:
+    """How many videos to list for a channel, and their minimum duration in seconds."""
+    min_duration = channel.get("min_duration_seconds", cfg.get("min_duration_seconds", 60))
+    return cfg.get("videos_per_channel", 12), min_duration
+
+
 async def fetch_channel_videos(
     channel: dict,
     invidious_url: str,
     count: int,
     min_duration: int,
     playlist_id: str | None = None,
+) -> list[dict]:
+    """List a channel's or playlist's videos and allow them to play.
+
+    Raises InvidiousError if Invidious can't list them.
+    """
+    videos = await _fetch_listing(channel, invidious_url, count, min_duration, playlist_id)
+    _listed_ids.update(v["id"] for v in videos if v["id"])
+    return videos
+
+
+async def _fetch_listing(
+    channel: dict,
+    invidious_url: str,
+    count: int,
+    min_duration: int,
+    playlist_id: str | None,
 ) -> list[dict]:
     """Fetch videos via Invidious. Uses playlist(s) if specified, else channel uploads."""
     async with httpx.AsyncClient(timeout=INVIDIOUS_TIMEOUT) as client:
@@ -733,29 +807,28 @@ async def home(request: Request, channel: str | None = None, playlist: str | Non
             "is_live_cams": False,
             "kid_name": kid_name,
         })
-    count = cfg.get("videos_per_channel", 12)
-    min_dur = cfg.get("min_duration_seconds", 60)
 
     videos: list[dict] = []
     cams: list[dict] = []
     selected_playlists: list[dict] = []
     is_live_cams = bool(cams_channel and channel == cams_channel)
+    load_failed = False
 
     if is_live_cams:
         cams = await fetch_live_cams(invidious_url, cfg.get("live_cams", []))
     elif channel:
         ch = next((c for c in channels if c["name"] == channel), None)
         if ch:
-            min_dur = ch.get("min_duration_seconds", min_dur)
-            if "playlists" in ch:
-                selected_playlists = ch["playlists"]
-                if playlist:
+            count, min_dur = _list_limits(cfg, ch)
+            selected_playlists = ch.get("playlists", [])
+            if playlist or not selected_playlists:
+                try:
                     videos = await fetch_channel_videos(ch, invidious_url, count, min_dur, playlist_id=playlist)
-            elif "playlist" in ch:
-                videos = await fetch_channel_videos(ch, invidious_url, count, min_dur)
-            else:
-                videos = await fetch_channel_videos(ch, invidious_url, count, min_dur)
-                videos = sorted(videos, key=lambda v: v.get("published_ts", 0), reverse=True)
+                except InvidiousError as e:
+                    print(f"Could not list {channel}: {e}", flush=True)
+                    load_failed = True
+            if "playlists" not in ch and "playlist" not in ch:
+                videos.sort(key=lambda v: v.get("published_ts", 0), reverse=True)
 
     return templates.TemplateResponse("index.html", {
         "request": request,
@@ -767,6 +840,7 @@ async def home(request: Request, channel: str | None = None, playlist: str | Non
         "selected_playlist": playlist,
         "selected_playlists": selected_playlists,
         "is_live_cams": is_live_cams,
+        "load_failed": load_failed,
         "kid_name": kid_name,
     })
 
@@ -787,16 +861,16 @@ async def random_episode(channel: str, playlist: str | None = None):
     if not ch:
         return RedirectResponse("/", status_code=302)
 
-    count = cfg.get("videos_per_channel", 12)
-    min_dur = ch.get("min_duration_seconds", cfg.get("min_duration_seconds", 60))
+    count, min_dur = _list_limits(cfg, ch)
     playlist_id = playlist
 
     if ch.get("playlists") and not playlist_id:
         playlist_id = random.choice(ch["playlists"])["id"]
 
-    videos = await fetch_channel_videos(ch, invidious_url, count, min_dur, playlist_id=playlist_id)
-    if not videos and "playlists" in ch and playlist_id:
-        videos = await fetch_channel_videos(ch, invidious_url, count, min_dur)
+    try:
+        videos = await fetch_channel_videos(ch, invidious_url, count, min_dur, playlist_id=playlist_id)
+    except InvidiousError:
+        videos = []  # the channel page shows the error
 
     if not videos:
         back = f"/?channel={quote(channel)}"
@@ -828,14 +902,19 @@ async def watch(request: Request, video_id: str, channel: str | None = None):
     hls_url: str | None = None
     invidious_embed_url: str | None = None
 
-    # The API is asked only whether the video is live. When it fails (YouTube rejects
-    # the companion's PO token, iv-org/invidious-companion#413), the embed still plays.
-    video_info: dict | None = None
-    if invidious_url:
-        async with httpx.AsyncClient(timeout=10) as client:
-            video_info = await _fetch_video_info(client, invidious_url, video_id)
+    try:
+        listed = await _is_listed(cfg, video_id, channel)
+    except InvidiousError as e:
+        print(f"Could not check that {video_id} is listed: {e}", flush=True)
+        invidious_url = None  # the page shows "couldn't be loaded"
+    else:
+        if not listed:
+            return RedirectResponse("/", status_code=302)
 
-    is_live = bool(video_info and video_info.get("liveNow")) or _is_configured_live_cam(cfg, video_id)
+    is_live = _is_configured_live_cam(cfg, video_id)
+    blocked_in_sabr = False
+    if invidious_url and not is_live:
+        is_live, blocked_in_sabr = await _check_video(video_id)
     safe_id = quote(video_id, safe="")
     if is_live:
         # Relative URL: request.base_url is http:// behind Caddy (uvicorn ignores
@@ -845,12 +924,12 @@ async def watch(request: Request, video_id: str, channel: str | None = None):
         # Invidious's SABR player fetches the video in the browser through Invidious's
         # /proxy route, with no companion or PO token (iv-org/invidious#5814). The DASH
         # player needs the companion, so it only plays what YouTube blocks in SABR.
-        quality = "dash" if await _is_blocked_in_sabr(video_id) else "sabr"
+        quality = "dash" if blocked_in_sabr else "sabr"
         invidious_embed_url = (
             f"{invidious_url}/embed/{safe_id}?quality={quality}&autoplay=1"
             "&related_videos=false&comments=false&continue=false"
         )
-    # Otherwise no Invidious is configured: the page shows "couldn't be loaded".
+    # Otherwise there is no Invidious to play it: the page shows "couldn't be loaded".
 
     if channel:
         back_href = f"/?channel={quote(channel)}"
@@ -861,8 +940,6 @@ async def watch(request: Request, video_id: str, channel: str | None = None):
 
     return templates.TemplateResponse("watch.html", {
         "request": request,
-        "video_id": video_id,
-        "is_live": is_live,
         "hls_url": hls_url,
         "invidious_embed_url": invidious_embed_url,
         "channels": get_channels(cfg),

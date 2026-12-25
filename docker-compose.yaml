@@ -8,6 +8,4 @@ services:
     volumes:
       - ./config.yaml:/app/config.yaml:ro
       - ./data:/app/data
-    dns:
-      - 192.0.2.1
     restart: unless-stopped

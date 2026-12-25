@@ -8,10 +8,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/style.css">
 </head>
-<body
-  data-video-id="{{ video_id }}"
-  data-is-live="{{ 'true' if is_live else 'false' }}"
-  data-hls-url="{{ hls_url or '' }}">
+<body data-hls-url="{{ hls_url or '' }}">
 
   <header>
     <a href="/" class="logo">🌈 {{ kid_name }}<span>Tube</span></a>
@@ -41,8 +38,8 @@
 
   {% if hls_url %}
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.7"></script>
-  {% endif %}
   <script src="/static/watch.js"></script>
+  {% endif %}
 
 </body>
 </html>
